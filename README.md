@@ -15,7 +15,8 @@
 | Backend  | `4wfup-gqaaa-aaaas-qdqca-cai` |
 | Frontend | `4res3-liaaa-aaaas-qdqcq-cai` |
 
-This README describes version **0.7.0**. What changed since 0.6.0 is at the end.
+This README describes version **0.7.0** of the canister, and the frontend as it is in this repository. What changed since
+0.6.0 is at the end.
 
 ## What it is, and what it is not
 
@@ -78,7 +79,10 @@ Every limit is enforced by the canister (`src/eliza_backend/src/limits.rs`).
   (`coo:floor:<canister>:<principal>`, and `coo:revision:<principal>` from versions before 0.7.0). They show which
   principals used this browser; they are kept on purpose, so that a conversation older than one this browser has
   seen is never shown, and are not removed by signing out. Also a random marker that changes on every sign-out
-  (`coo:signed-out`). Internet Identity's client keeps a fresh, unused session key in IndexedDB.
+  (`coo:signed-out`). The session's key and delegation (IndexedDB, `auth-client-db`) are deleted; a
+  list of up to 50 names of earlier sign-out marks, which contain the time, can remain there. When the deletion fails,
+  the session and its `coo:session-ended:…` mark stay until the next page load (see "Signing out ends the session"
+  below).
 - **A clear whose answer never arrives can let the conversation from just before it show for a few seconds.** What
   holds: a tab that receives the clear's answer shows the cleared conversation and never an older one, and any
   answer below this device's floor is refused in every tab. But the floor a clear raises before it is sent is a
@@ -92,16 +96,17 @@ Every limit is enforced by the canister (`src/eliza_backend/src/limits.rs`).
   sent meanwhile meets a `Conflict` and the thread is read again, but if that read too comes from a replica still
   behind, it can show the same conversation once more. Closing this completely would need the clear to carry a
   request id and a status, as `send_message` does — a change to the canister's interface.
-- **Not tested: a real Internet Identity sign-in racing a sign-out in another tab.** Both tabs share the auth
-  client's IndexedDB; whether a sign-out whose deletion of the stored key lands after a new sign-in in another tab
-  leaves that new session's key or delegation inconsistent on the next reload has only been reasoned about (the
-  mock backend has no such storage).
-- **The JavaScript SDK is deprecated.** The frontend uses `@dfinity/agent` and `@dfinity/auth-client` 2.4.1 (pinned);
-  their successor is `@icp-sdk`. The send/re-send logic depends on the exact behaviour of 2.4.1, so the migration is
-  a project of its own and has not been done.
-- **Sign-in still goes to `identity.internetcomputer.org`.** DFINITY recommends `id.ai`; both are the same service
-  and no deadline has been announced. The switch is deferred until it is confirmed that no user's principal
-  changes with it.
+- **Signing out ends the session in this browser only.** The delegation Internet Identity issued stays valid until it
+  expires (8 hours are asked for); it is deleted here, together with the key it is for, which cannot be exported. From
+  the moment of signing out it is also marked (localStorage, `coo:session-ended:…`), so it is not restored even if the
+  deletion fails or the page is closed before it. `@icp-sdk/auth` 12 can revoke a session at Internet Identity, but its 5-minute delegations are judged by the
+  device's clock while the replica allows no difference, so a clock that is a little slow has calls refused every few
+  minutes. That is why the app uses `@icp-sdk/signer` directly (`src/lib/iiAuth.ts`, `src/lib/iiWindow.ts`).
+- **Not tested automatically: Internet Identity itself.** The browser tests sign in at a stand-in that speaks the same
+  protocol. The delegations it issues are real, and the
+  local replica checks them. The browser's pop-up blocker is not exercised. Before a release that touches signing in, check with a real
+  account that the principal is unchanged, and sign in on an iPhone and an Android phone (slowly, too: the app's page is
+  suspended while Internet Identity is in front).
 - **Operator risk.** The canister's controller is a single key. Keep it in an encrypted dfx identity or a hardware
   wallet; `dfx` warns when a plaintext identity is used on mainnet, and that warning should not be silenced.
 
@@ -119,6 +124,9 @@ make deploy-local    # local replica, Internet Identity, backend (fallback provi
 The LLM canister exists only on mainnet. A local deployment uses the **fallback provider**, which echoes the start
 of your message and says so.
 
+Signing in with Internet Identity does not work locally: `dfx deps` deploys its backend canister, and the pages are in
+a separate frontend canister that is not part of this setup. Use `?dev-identity` (below) instead.
+
 Just the UI, without a replica: `cd src/eliza_frontend && npm run dev`, then open
 `http://localhost:5173/?mock=chat` (other states: `signedout`, `empty`, `rich`, `slow`, `error`, `busy`, `offline`,
 `lostreply`, `inprogress`, `historyerror`, `expiring`, …; see `src/dev/mockBackend.ts`). The real client against a
@@ -134,7 +142,7 @@ either.
 | `make test` | canister unit tests, frontend type check and unit tests |
 | `make test-canister` | the above for the canister plus PocketIC integration tests, including the upgrade from the version deployed on mainnet and from 0.6.0 (each built from its commit) and an upgrade at the full storage budget |
 | `make e2e` | browser tests against the mock (Chromium and WebKit) and the accessibility check; needs `npm run dev` running |
-| `make e2e-local` | the real client, served by the local asset canister under the security headers it sends in production: sign-in (with a locally made identity), queries, update calls and the certified read, failing on any Content-Security-Policy violation or console error; and the headers themselves. `scripts/e2e-local.sh` puts the normal bundle back afterwards, also when it is interrupted |
+| `make e2e-local` | the real client, served by the local asset canister under the security headers it sends in production: signing in at a stand-in for Internet Identity (Chromium and WebKit), queries, update calls and the certified read, failing on any Content-Security-Policy violation or console error; and the headers themselves. `scripts/e2e-local.sh` puts the normal bundle back afterwards, also when it is interrupted |
 | `make check` | formatting, clippy, and that the Candid file and the generated bindings match the code |
 
 First time: `cd src/eliza_frontend && npx playwright install chromium webkit`.
@@ -364,8 +372,13 @@ new character applies to existing conversations from their next message. Both se
 
 ## Tech stack
 
-Rust, ic-cdk 0.20, candid · React 18, TypeScript, Vite 6 · `@dfinity/agent` and `@dfinity/auth-client` 2.4.1 ·
+Rust, ic-cdk 0.20, candid · React 18, TypeScript, Vite 6 · `@icp-sdk/core` 6 and `@icp-sdk/signer` 7 ·
 Internet Identity · PocketIC, vitest, Playwright.
+
+## Changes since 0.7.0 (frontend only)
+
+The frontend uses `@icp-sdk/core` and `@icp-sdk/signer` in place of `@dfinity/agent` and `@dfinity/auth-client`, and signs
+in at `https://id.ai`. Principals and existing sessions stay as they are.
 
 ## Changes in 0.7.0
 

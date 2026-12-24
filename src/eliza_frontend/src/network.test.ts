@@ -27,14 +27,14 @@ describe('network', () => {
       expect(network.local, host).toBe(false);
       expect(network.backendCanisterId).toBe('4wfup-gqaaa-aaaas-qdqca-cai');
       expect(network.host).toBe('https://icp-api.io');
-      expect(network.identityProvider).toBe('https://identity.internetcomputer.org');
+      expect(network.identityProvider).toBe('https://id.ai/authorize');
     }
   });
 
   it('uses the local replica on a local host', () => {
     const network = networkFor('localhost', 'http://localhost:5173');
     expect(network.local).toBe(true);
-    expect(network.identityProvider).toMatch(/^http:\/\/[a-z0-9-]+\.localhost:4943$/);
+    expect(network.identityProvider).toMatch(/^http:\/\/[a-z0-9-]+\.localhost:4943\/authorize$/);
   });
 
   // Review finding 11: the agent's own guess sends the calls of a page on [::1] to mainnet.

@@ -760,7 +760,7 @@ await test('Cancel during sign-in is final: a sign-in that completes afterwards 
   // The mock completes the sign-in about a second later.
   await p.waitForTimeout(2500);
   expect((await p.locator('.chat').count()) === 0, 'still signed out');
-  expect((await p.evaluate(() => window.__mock.session)) === false, 'its delegation is discarded');
+  expect((await p.evaluate(() => window.__mock.session)) === false, 'its delegation is not stored');
   await p.waitForFunction(() => !document.querySelector('.btn-primary')?.disabled, null, { timeout: 3000 });
   // A sign-in the user does not cancel still works.
   await p.getByRole('button', { name: /sign in/i }).click();
@@ -778,7 +778,8 @@ await test('A tab that is still restoring its session when another tab signs out
   await other.waitForSelector('.signin-actions:not(.is-hidden)', { timeout: 6000 });
   expect((await other.locator('.notice').innerText()).includes('another tab'), 'says why');
   expect((await other.locator('.chat').count()) === 0, 'not signed in');
-  await other.waitForFunction(() => window.__mock.session === false, null, { timeout: 3000 });
+  await other.waitForSelector('.signin-actions .btn-primary:enabled', { timeout: 3000 });
+  expect(await other.evaluate(() => window.__mock.session), 'what is stored is left to the tab that signed out');
 });
 
 await test('A tab that finds the stored session idle at start-up signs out a tab that is restoring it', async (p, ctx) => {
@@ -800,23 +801,24 @@ for (const [second, ending] of [
   ['hang', 'is cancelled'],
   ['lateerror', 'fails'],
 ]) {
-  await test(`A cancelled sign-in that completes during a newer one is discarded when the newer one ${ending}`, async (p) => {
+  await test(`A cancelled sign-in that completes during a newer one is not used when the newer one ${ending}`, async (p) => {
     await open(p, `?mock=signedout&signin=late,${second}`);
     await p.getByRole('button', { name: /sign in/i }).click();
     await p.waitForSelector('text=Allow pop-ups', { timeout: 5000 });
     await p.getByRole('button', { name: 'Cancel' }).click();
     // A newer attempt, still in progress when the first one completes (4 s after it began).
     await p.getByRole('button', { name: /sign in/i }).click();
-    await p.waitForFunction(() => window.__mock.session === true, null, { timeout: 4000 });
+    // Its 4 s are over by then; "Allow pop-ups" shows 3 s into the second attempt.
+    await p.waitForTimeout(1500);
     expect((await p.locator('.chat').count()) === 0, 'the cancelled attempt is not used');
+    expect((await p.evaluate(() => window.__mock.session)) === false, 'nor stored: a reload would not restore it');
     if (second === 'hang') {
       await p.waitForSelector('text=Allow pop-ups', { timeout: 5000 });
       await p.getByRole('button', { name: 'Cancel' }).click();
     } else {
       await p.waitForSelector('.notice-error', { timeout: 6000 });
     }
-    // The delegation the cancelled attempt left behind is thrown away: a reload would not restore it.
-    await p.waitForFunction(() => window.__mock.session === false, null, { timeout: 3000 });
+    expect((await p.evaluate(() => window.__mock.session)) === false, 'nothing is stored');
     expect((await p.locator('.chat').count()) === 0, 'still signed out');
   });
 }
@@ -1002,10 +1004,11 @@ await test("A late clear of one user does not touch the next user's conversation
   await p.waitForFunction((n) => document.querySelectorAll('.msg-assistant:not(.thinking)').length === n + 1, before);
 });
 
-await test('A clear from an earlier session that succeeds late brings the thread up to date after signing back in', async (p) => {
+for (const answer of ['', '&clearanswer=invalid']) {
+await test(`A clear from an earlier session that ${answer ? 'loses its answer to the old session' : 'succeeds late'} brings the thread up to date after signing back in`, async (p) => {
   await p.clock.install();
   // The clear answers (and clears) 40 s after it is sent.
-  await p.goto(`${BASE}/?mock=chat&clear=40000`);
+  await p.goto(`${BASE}/?mock=chat&clear=40000${answer}`);
   await p.clock.runFor(1500);
   await p.waitForSelector('.thread[aria-busy="false"]');
   await p.getByRole('button', { name: 'Account' }).click();
@@ -1028,6 +1031,7 @@ await test('A clear from an earlier session that succeeds late brings the thread
   await p.locator('textarea').fill('after');
   expect(!(await p.locator('.send-btn').isDisabled()), 'and sending is possible again');
 });
+}
 
 await test('History behind what this device saw is settled by asking the canister through consensus', async (p) => {
   await open(p, '?mock=chat&delay=200');

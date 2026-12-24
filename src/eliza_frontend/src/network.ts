@@ -19,6 +19,7 @@ export interface Network {
   backendCanisterId: string | undefined;
   /** Where the agent sends calls. */
   host: string;
+  /** The page that signs people in (Internet Identity's ICRC-29 window). */
   identityProvider: string;
 }
 
@@ -29,7 +30,7 @@ export function networkFor(hostname: string, origin: string): Network {
       local: false,
       backendCanisterId: MAINNET_BACKEND,
       host: 'https://icp-api.io',
-      identityProvider: 'https://identity.internetcomputer.org',
+      identityProvider: 'https://id.ai/authorize',
     };
   }
   // dfx writes the local ids to .env at the repository root; Vite inlines these two when it serves or builds.
@@ -42,7 +43,7 @@ export function networkFor(hostname: string, origin: string): Network {
     // calls of a page opened on [::1] to mainnet. Locally the API is served on every origin the app can be on: the
     // replica's gateway answers /api on the frontend canister's own host, and the dev server passes /api on to it.
     host: origin,
-    identityProvider: `http://${internetIdentity}.localhost:${LOCAL_REPLICA_PORT}`,
+    identityProvider: `http://${internetIdentity}.localhost:${LOCAL_REPLICA_PORT}/authorize`,
   };
 }
 
