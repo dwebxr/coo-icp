@@ -2,9 +2,11 @@
 // minutes of inactivity" also holds when the tab was closed or the computer slept), and that one of them signed
 // out (so the others do too).
 
-// The last activity in any tab: "<wall-clock ms>|<tab id>". One rule: it is only ever replaced by a later time, so
-// a write that was held back (or a tab whose clock is behind) cannot push another tab's newer activity back. Each
-// write reads, compares and writes under a cross-tab Web Lock (best effort where there are none).
+// The last activity in any tab: "<wall-clock ms>|<tab id>|<sign-out generation of its session>". Two rules. It is
+// only ever replaced by a later time, so a write that was held back (or a tab whose clock is behind) cannot push
+// another tab's newer activity back. And it counts only for the sessions of its generation (see SIGN_OUT_KEY): a tab
+// that has not heard yet that another one signed out neither replaces a newer session's activity nor leaves its own
+// for it. Each write reads, compares and writes under a cross-tab Web Lock (best effort where there are none).
 const ACTIVITY_KEY = 'coo:last-active';
 /**
  * Changes on every sign-out in any tab. Durable, so a tab that was busy restoring a session when it changed still
@@ -38,10 +40,23 @@ interface Stored {
   tab: string;
 }
 
-/** Null when nothing (or nothing readable) is stored. A value without a tab id is another tab's. */
+// The sign-out generation this tab's session began with (startActivity).
+let session: string | null = null;
+
+/** Whether nobody has signed out since a session of this generation began (as far as storage can tell). */
+export function isCurrentGeneration(generation: string | null): boolean {
+  const now = signOutGeneration();
+  return now === null || now === generation;
+}
+
+/**
+ * Null when nothing (or nothing readable) is stored, or only the activity of a session that was signed out. A value
+ * without a tab id is another tab's; one without a generation is from an earlier version of the app, and counts.
+ */
 function readStored(): Stored | null {
   try {
-    const [time, tab = ''] = (localStorage.getItem(ACTIVITY_KEY) ?? '').split('|');
+    const [time, tab = '', generation] = (localStorage.getItem(ACTIVITY_KEY) ?? '').split('|');
+    if (generation !== undefined && !isCurrentGeneration(generation || null)) return null;
     const wall = Number(time);
     return Number.isFinite(wall) && wall > 0 ? { wall, tab } : null;
   } catch {
@@ -55,11 +70,12 @@ const webLocks = () => (typeof navigator === 'undefined' ? undefined : navigator
 let cleared = 0;
 
 /** Only a later time replaces the stored one. A stored time in the future says nothing and may be replaced. */
-function compareAndWrite(time: number) {
+function compareAndWrite(time: number, generation: string | null) {
+  if (!isCurrentGeneration(generation)) return;
   const stored = readStored();
   if (stored && stored.wall >= time && stored.wall <= Date.now()) return;
   try {
-    localStorage.setItem(ACTIVITY_KEY, `${time}|${TAB}`);
+    localStorage.setItem(ACTIVITY_KEY, `${time}|${TAB}|${generation ?? ''}`);
   } catch {
     // Storage unavailable: this tab's own activity still counts.
   }
@@ -70,9 +86,10 @@ function writeActivity() {
   trailing = null;
   writtenMono = monotonic();
   const time = lastWall;
-  const generation = cleared;
+  const generation = session;
+  const clearedThen = cleared;
   const write = () => {
-    if (generation === cleared) compareAndWrite(time);
+    if (clearedThen === cleared) compareAndWrite(time, generation);
   };
   // Read, compare and write inside a cross-tab Web Lock, so no other tab can write between this tab's read and its
   // write. Without Web Locks — or when the lock cannot be had — it is best effort: two tabs writing at the same
@@ -93,6 +110,12 @@ export function noteActivity(force = false) {
   const since = writtenMono === null ? Infinity : lastMono - writtenMono;
   if (force || since >= WRITE_EVERY_MS) writeActivity();
   else trailing ??= setTimeout(writeActivity, WRITE_EVERY_MS - since);
+}
+
+/** A session begins, which is activity. `generation`: the sign-out generation it is known to be good up to. */
+export function startActivity(generation: string | null) {
+  session = generation;
+  noteActivity(true);
 }
 
 /** Milliseconds since the last activity in any tab; null when none was ever recorded. */
@@ -154,12 +177,24 @@ export function announceSignOut() {
  */
 export function onSignOutElsewhere(listener: () => void, seen: () => string | null): () => void {
   if (typeof window === 'undefined') return () => {};
+  const look = () => {
+    if (!isCurrentGeneration(seen())) listener();
+  };
   // The storage event fires in the other tabs of this origin only, never in the one that wrote.
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== SIGN_OUT_KEY) return;
-    const now = signOutGeneration();
-    if (now !== null && now !== seen()) listener();
+    if (event.key === SIGN_OUT_KEY) look();
+  };
+  // A page the browser kept while the user was on another one, and shows again on Back or Forward, was not running
+  // when the event fired: Chrome delivers it then, Safari never does. So it also looks whenever it is shown.
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') look();
   };
   window.addEventListener('storage', onStorage);
-  return () => window.removeEventListener('storage', onStorage);
+  window.addEventListener('pageshow', look);
+  document.addEventListener('visibilitychange', onVisible);
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener('pageshow', look);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
 }

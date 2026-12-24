@@ -32,9 +32,11 @@ import {
   announceSignOut,
   clearActivity,
   idleFor,
+  isCurrentGeneration,
   noteActivity,
   onSignOutElsewhere,
   signOutGeneration,
+  startActivity,
 } from './lib/sessionSync';
 import { network } from './network';
 
@@ -195,9 +197,10 @@ export function useCoo(backend: Backend) {
       setNotice(END_NOTICE[reason]);
       go('signedOut');
       markAuthReady(false);
-      // An expired delegation ends in every tab by itself; any other sign-out is for the whole browser.
-      if (reason !== 'expired') clearActivity();
+      // An expired delegation ends in every tab by itself, and "elsewhere" was the other tab's doing: what is stored
+      // may be a newer session's by now. Any other sign-out is for the whole browser.
       const scope: SignOutScope = reason === 'user' || reason === 'idle' ? 'browser' : 'tab';
+      if (scope === 'browser') clearActivity();
       // Called before the other tabs are told: from then on none of them can restore the session.
       const ended = backend.signOut(scope);
       if (scope === 'browser') announceSignOut();
@@ -357,7 +360,7 @@ export function useCoo(backend: Backend) {
       principalRef.current = owner;
       setNotice(null);
       sessionGeneration.current = seen;
-      noteActivity(true);
+      startActivity(seen);
       go('ready');
       void loadHistory();
     },
@@ -444,7 +447,10 @@ export function useCoo(backend: Backend) {
     const check = () => {
       window.clearTimeout(timer);
       const idle = idleFor() ?? 0;
-      if (idle >= IDLE_TIMEOUT_MS) void endSession('idle');
+      // This timer can be first to notice that another tab signed out. An idle sign-out is for the whole browser, and
+      // would end the session begun there since.
+      if (!isCurrentGeneration(sessionGeneration.current)) void endSession('elsewhere');
+      else if (idle >= IDLE_TIMEOUT_MS) void endSession('idle');
       else timer = window.setTimeout(check, IDLE_TIMEOUT_MS - idle);
     };
     const active = () => noteActivity();

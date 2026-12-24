@@ -362,11 +362,11 @@ new character applies to existing conversations from their next message. Both se
   canister sends a Content-Security-Policy without inline script or style (`public/.ic-assets.json5`).
 - **Sessions.** The Internet Identity delegation is checked before every call. Ten minutes without activity in any
   tab signs every tab out, as does signing out in one of them — also a tab that is still restoring the session when
-  that happens, and a session found idle when a tab opens. A tab in the middle of signing in is left to finish: that
-  is a new, explicit sign-in, and a session is not ended by the news of sign-outs from before it began, however
-  late or out of order that news arrives (each notification is checked against the sign-out last recorded, not
-  against what it says). All of this goes through the browser's localStorage; where it cannot be used, each tab
-  still ends its own session when it is idle or its delegation expires.
+  that happens, a page shown again by Back or Forward, and a session found idle when a tab opens. A tab in the middle
+  of signing in is left to finish: that is a new, explicit sign-in, and a session is not ended by the news of
+  sign-outs from before it began, however late or out of order that news arrives (each notification is checked
+  against the sign-out last recorded, not against what it says). All of this goes through the browser's localStorage;
+  where it cannot be used, each tab still ends its own session when it is idle or its delegation expires.
 - **Stored data.** Conversations are stored in the canister unencrypted; node providers of the subnet and the
   canister's controllers can read them.
 

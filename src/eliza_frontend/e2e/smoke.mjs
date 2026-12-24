@@ -862,6 +862,38 @@ await test('Signing out in one tab signs out the other', async (p, ctx) => {
   expect((await other.locator('textarea').inputValue()) === '', 'its draft is gone');
 });
 
+// Safari does not tell a page it kept for Back and Forward that another tab signed out in the meantime.
+await test('A page shown again by Back after a sign-out in another tab does not keep the session', async (p) => {
+  await open(p, '?mock=chat');
+  const showAgain = () => p.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await showAgain();
+  await p.waitForTimeout(300);
+  expect((await p.locator('.chat').count()) === 1, 'without a sign-out it stays signed in');
+  // Another tab signed out and in again, and was used a second ago. This page gets no event for any of it.
+  const theirs = await p.evaluate(() => {
+    localStorage.setItem('coo:signed-out', 'while-the-page-was-kept');
+    localStorage.setItem('coo:last-active', `${Date.now() - 1000}|another-tab|while-the-page-was-kept`);
+    return localStorage.getItem('coo:last-active');
+  });
+  await showAgain();
+  await p.waitForSelector('.signin', { timeout: 3000 });
+  expect((await p.locator('.notice').innerText()).includes('another tab'), 'says why');
+  expect((await p.evaluate(() => localStorage.getItem('coo:last-active'))) === theirs, "the newer session's activity is kept");
+});
+
+// The idle timer of a page that was not running can fire before the page hears of a sign-out in another tab.
+await test("The idle timer does not end the whole browser's session after a sign-out in another tab", async (p) => {
+  await p.clock.install();
+  await p.goto(`${BASE}/?mock=chat`);
+  await p.clock.runFor(1500);
+  await p.waitForSelector('.thread[aria-busy="false"]');
+  await p.evaluate(() => localStorage.setItem('coo:signed-out', 'not-heard-of-yet')); // no event for this page
+  await p.clock.runFor(11 * 60 * 1000);
+  await p.waitForSelector('.signin', { timeout: 5000 });
+  expect((await p.locator('.notice').innerText()).includes('another tab'), 'says why');
+  expect((await p.evaluate(() => localStorage.getItem('coo:signed-out'))) === 'not-heard-of-yet', 'announces no sign-out of its own');
+});
+
 await test('A session that sat idle with the tab closed is not restored', async (p, ctx) => {
   await ctx.addInitScript(() => localStorage.setItem('coo:last-active', String(Date.now() - 11 * 60 * 1000)));
   await p.goto(`${BASE}/?mock=chat`);
