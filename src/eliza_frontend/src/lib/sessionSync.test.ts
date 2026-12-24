@@ -10,7 +10,7 @@ async function openTab(): Promise<typeof import('./sessionSync')> {
   return import('./sessionSync');
 }
 
-/** The time part of the stored activity ("<wall ms>|<tab id>"). */
+/** The time part of the stored activity ("<wall ms>|<tab id>|<sign-out generation>"). */
 const storedTime = () => data.get('coo:last-active')?.split('|')[0];
 
 /**
@@ -314,6 +314,7 @@ describe('idle time and the clocks', () => {
 // Review finding 2.
 describe('sign-out across tabs', () => {
   let target: EventTarget;
+  let page: EventTarget & { visibilityState: string };
   const storageEvent = (key: string | null, newValue: string | null, oldValue: string | null = null) =>
     target.dispatchEvent(Object.assign(new Event('storage'), { key, newValue, oldValue }));
   /** Another tab signs out: it writes a new generation, and this tab gets the event for it. */
@@ -326,6 +327,8 @@ describe('sign-out across tabs', () => {
   beforeEach(() => {
     target = new EventTarget();
     vi.stubGlobal('window', target);
+    page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    vi.stubGlobal('document', page);
   });
 
   it('changes the generation on every sign-out, and keeps it', () => {
@@ -396,5 +399,70 @@ describe('sign-out across tabs', () => {
     expect(heard).not.toHaveBeenCalled();
     signsOut('g3');
     expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  // Safari never delivers the storage event to a page it kept for Back and Forward.
+  it.each(['pageshow', 'visibilitychange'])('finds a sign-out it got no event for when shown again (%s)', (shown) => {
+    const show = () => (shown === 'pageshow' ? target : page).dispatchEvent(new Event(shown));
+    const heard = vi.fn();
+    let sessionSaw: string | null = null;
+    const stop = sync.onSignOutElsewhere(heard, () => sessionSaw);
+    show(); // nobody signed out
+    expect(heard).not.toHaveBeenCalled();
+    data.set('coo:signed-out', 'g1');
+    show();
+    expect(heard).toHaveBeenCalledTimes(1);
+    sessionSaw = 'g1'; // a session that began after that sign-out
+    show();
+    expect(heard).toHaveBeenCalledTimes(1);
+    data.set('coo:signed-out', 'g2');
+    stop();
+    show();
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not look when the page is being hidden', () => {
+    const heard = vi.fn();
+    sync.onSignOutElsewhere(heard, () => null);
+    data.set('coo:signed-out', 'g1');
+    page.visibilityState = 'hidden';
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  // Codex review: the page shown again signs out late, when another tab may already have begun a newer session.
+  describe('activity belongs to the sessions of one sign-out generation', () => {
+    // This tab's session began before another tab signed out (g1), which this tab has not heard of yet.
+    beforeEach(() => {
+      vi.advanceTimersByTime(60_000); // the clock starts at 0, which would read as no activity
+      sync.startActivity(null);
+      data.set('coo:signed-out', 'g1');
+    });
+
+    it("does not replace a newer session's activity, whether noted now or held back", () => {
+      const theirs = `${Date.now()}|another-tab|g1`;
+      data.set('coo:last-active', theirs);
+      vi.advanceTimersByTime(1_000);
+      sync.noteActivity(true);
+      expect(data.get('coo:last-active')).toBe(theirs);
+      vi.advanceTimersByTime(1_000);
+      sync.noteActivity(); // held back by the write limit, and attempted when the interval ends
+      vi.advanceTimersByTime(2 * sync.WRITE_EVERY_MS);
+      expect(data.get('coo:last-active')).toBe(theirs);
+    });
+
+    it('does not make a later session look idle by what it had stored', async () => {
+      expect(data.get('coo:last-active')).toBe('60000|' + data.get('coo:last-active')!.split('|')[1] + '|');
+      const later = await openTab();
+      expect(later.idleFor()).toBeNull();
+      later.startActivity('g1');
+      expect(data.get('coo:last-active')).toMatch(/^60000\|.+\|g1$/);
+      expect((await openTab()).idleFor()).toBe(0);
+    });
+
+    it('counts what an earlier version of the app stored, which has no generation', async () => {
+      data.set('coo:last-active', `${Date.now() - 5_000}|another-tab`);
+      expect((await openTab()).idleFor()).toBe(5_000);
+    });
   });
 });
