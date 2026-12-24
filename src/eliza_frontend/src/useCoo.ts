@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SessionInvalid, SignInCancelled, type Backend, type Conversation, type Session } from './backend';
+import {
+  SessionInvalid,
+  SignInBlocked,
+  SignInCancelled,
+  SignInClock,
+  SignInRestricted,
+  type Backend,
+  type Conversation,
+  type Session,
+  type SignOutScope,
+} from './backend';
 import { sleep, within } from './lib/async';
 import { judgeLostClear, mergeHistory, nextId, reconcile, turnsKey, type ChatMessage } from './lib/thread';
 import { BUSY_REASON, DELIVERY_WINDOW_MS, deliver } from './lib/delivery';
@@ -69,6 +79,10 @@ export const NOTICES = {
   idle: { tone: 'info', text: 'Signed out after 10 minutes of inactivity.' },
   elsewhere: { tone: 'info', text: 'Signed out in another tab.' },
   signInFailed: { tone: 'error', text: 'Sign-in failed. Please try again.' },
+  signInBlocked: { tone: 'error', text: 'Allow pop-ups for this site, then sign in again.' },
+  signInRestricted: { tone: 'error', text: 'To send messages, sign in with “Actions & questions”.' },
+  signInClock: { tone: 'error', text: "Check this device's date and time, then sign in again." },
+  signOutFailed: { tone: 'error', text: "Couldn't sign out fully. Clear this site's data in the browser." },
   startFailed: { tone: 'error', text: "Couldn't start sign-in. Reload the page." },
 } satisfies Record<string, Notice>;
 
@@ -109,7 +123,7 @@ export function useCoo(backend: Backend) {
   // Survives an expired session so the user does not lose what they were typing — if the same user signs in again.
   const [draft, setDraft] = useState('');
   const draftOwner = useRef<string | null>(null);
-  // False until the auth client exists, and while it is replaced after sign-out.
+  // False until an earlier session has been looked for, and while one is being deleted after sign-out.
   const [authReady, setAuthReady] = useState(false);
 
   // Bumped on every session change; async results from an older session are dropped.
@@ -123,9 +137,6 @@ export function useCoo(backend: Backend) {
   const historyRef = useRef<HistoryState>('loading');
   historyRef.current = history;
   const signInAttempt = useRef(0);
-  // A cancelled sign-in completed while a newer attempt was in progress: its delegation was kept for the newer
-  // attempt's sake, and is discarded if that one ends without a session.
-  const abandonedSignIn = useRef(false);
   // The sign-out generation (lib/sessionSync) when the current session began: a notification of it is older news.
   const sessionGeneration = useRef<string | null>(null);
   const alive = useRef(true);
@@ -186,13 +197,16 @@ export function useCoo(backend: Backend) {
       markAuthReady(false);
       // An expired delegation ends in every tab by itself; any other sign-out is for the whole browser.
       if (reason !== 'expired') clearActivity();
-      if (reason === 'user' || reason === 'idle') announceSignOut();
+      const scope: SignOutScope = reason === 'user' || reason === 'idle' ? 'browser' : 'tab';
+      // Called before the other tabs are told: from then on none of them can restore the session.
+      const ended = backend.signOut(scope);
+      if (scope === 'browser') announceSignOut();
       try {
-        await backend.signOut();
+        await ended;
         if (alive.current) markAuthReady(true);
       } catch (err) {
         console.error('Sign-out error:', err);
-        if (alive.current) setNotice(NOTICES.startFailed);
+        if (alive.current) setNotice(NOTICES.signOutFailed);
       }
     },
     [backend],
@@ -322,14 +336,16 @@ export function useCoo(backend: Backend) {
         return applied;
       } catch (err) {
         console.error('History refresh error:', err);
+        if (myGen === gen.current) handleSessionError(err);
         return null;
       }
     },
-    [backend],
+    [backend, handleSessionError],
   );
 
   const startSession = useCallback(
-    (session: Session) => {
+    /** `seen`: the sign-out generation up to which the session is known to be good. */
+    (session: Session, seen = signOutGeneration()) => {
       resetSession();
       const owner = ownerOf(session.principal);
       // The floor an earlier version of the app kept for this principal (it only ever ran against mainnet).
@@ -340,7 +356,7 @@ export function useCoo(backend: Backend) {
       setPrincipal(session.principal);
       principalRef.current = owner;
       setNotice(null);
-      sessionGeneration.current = signOutGeneration();
+      sessionGeneration.current = seen;
       noteActivity(true);
       go('ready');
       void loadHistory();
@@ -348,7 +364,7 @@ export function useCoo(backend: Backend) {
     [loadHistory],
   );
 
-  // Restore an existing session on load. If the auth client is slow, show the sign-in screen with an
+  // Restore an existing session on load. If that is slow, show the sign-in screen with an
   // error after a while, and recover quietly if it finishes later.
   useEffect(() => {
     let active = true;
@@ -360,13 +376,16 @@ export function useCoo(backend: Backend) {
       setNotice(notice);
       go('signedOut');
       markAuthReady(false);
-      clearActivity();
+      // After a sign-out elsewhere, that tab deletes what it signed out of. What this one read may already be a newer
+      // session, stored since: it is not used, but it (and its activity) is left alone.
+      if (announce) clearActivity();
+      const ended = backend.signOut(announce ? 'browser' : 'page');
       if (announce) announceSignOut();
-      backend.signOut().then(
+      ended.then(
         () => active && markAuthReady(true),
         (err) => {
           console.error('Sign-out error:', err);
-          if (active) setNotice(NOTICES.startFailed);
+          if (active) setNotice(NOTICES.signOutFailed);
         },
       );
     };
@@ -387,7 +406,8 @@ export function useCoo(backend: Backend) {
           // The stored session outlived the idle limit while no tab was open (or the computer slept). The other tabs
           // are told too: one that is restoring the same session right now must not keep it.
           else if (session && idle !== null && idle >= IDLE_TIMEOUT_MS) discard(NOTICES.idle, true);
-          else if (session) startSession(session);
+          // The generation compared above, not one read again: a sign-out in between would be taken for older news.
+          else if (session) startSession(session, generation);
           else go('signedOut');
         }
       },
@@ -457,25 +477,6 @@ export function useCoo(backend: Backend) {
     [endSession],
   );
 
-  /** Throws away the delegation a sign-in produced, without a session ever using it. */
-  const discardDelegation = useCallback(() => {
-    markAuthReady(false);
-    backend.signOut().then(
-      () => alive.current && markAuthReady(true),
-      (err) => {
-        console.error('Sign-out error:', err);
-        if (alive.current) setNotice(NOTICES.startFailed);
-      },
-    );
-  }, [backend]);
-
-  /** A sign-in attempt ended without a session: a cancelled one that completed meanwhile is discarded now. */
-  const discardAbandoned = useCallback(() => {
-    if (!abandonedSignIn.current) return;
-    abandonedSignIn.current = false;
-    discardDelegation();
-  }, [discardDelegation]);
-
   const signIn = useCallback(() => {
     if (statusRef.current !== 'signedOut' || !authReadyRef.current) return;
     const attempt = ++signInAttempt.current;
@@ -485,37 +486,36 @@ export function useCoo(backend: Backend) {
     backend.signIn().then(
       (session) => {
         if (!alive.current) return;
-        if (attempt === signInAttempt.current && statusRef.current === 'signingIn') {
-          // This attempt's session is the one in use now.
-          abandonedSignIn.current = false;
-          startSession(session);
-          return;
-        }
-        // The user cancelled this attempt and it completed anyway (the identity window was still open). Cancel
-        // means cancel: the delegation it produced is discarded rather than used. If a newer attempt is under
-        // way, signing out now would break it: its own outcome decides, and if it ends without a session, this
-        // delegation is discarded then.
-        if (statusRef.current === 'signedOut') discardDelegation();
-        else if (statusRef.current === 'signingIn') abandonedSignIn.current = true;
+        // A cancelled attempt rejects, so this one is current; checked all the same, as nothing is stored before here.
+        if (attempt !== signInAttempt.current || statusRef.current !== 'signingIn') return;
+        startSession(session);
+        void backend.keepSession();
       },
       (err) => {
         if (!alive.current || attempt !== signInAttempt.current || statusRef.current !== 'signingIn') return;
         if (!(err instanceof SignInCancelled)) {
           console.error('Login error:', err);
-          setNotice(NOTICES.signInFailed);
+          setNotice(
+            err instanceof SignInBlocked
+              ? NOTICES.signInBlocked
+              : err instanceof SignInRestricted
+                ? NOTICES.signInRestricted
+                : err instanceof SignInClock
+                  ? NOTICES.signInClock
+                  : NOTICES.signInFailed,
+          );
         }
         go('signedOut');
-        discardAbandoned();
       },
     );
-  }, [backend, startSession, discardDelegation, discardAbandoned]);
+  }, [backend, startSession]);
 
   const cancelSignIn = useCallback(() => {
     if (statusRef.current !== 'signingIn') return;
     signInAttempt.current += 1;
+    backend.cancelSignIn();
     go('signedOut');
-    discardAbandoned();
-  }, [discardAbandoned]);
+  }, [backend]);
 
   const signOut = useCallback(() => endSession('user'), [endSession]);
 
@@ -745,12 +745,12 @@ export function useCoo(backend: Backend) {
           if (statusRef.current === 'ready') await resync();
           return 'failed';
         }
-        // The session is over: not run. (An earlier session's is that session's business, not the current one's.)
+        // The session is over: not run, unless only its answer was refused. (An earlier session's is that session's business, not the current one's.)
         if (err instanceof SessionInvalid) {
           if (sameSession) handleSessionError(err);
-          return 'failed';
+          if (!err.mayHaveRun) return 'failed';
         }
-        // Lost in transit: it may have run. The conversation is loaded through consensus in the session that is
+        // Its answer was lost: it may have run. The conversation is loaded through consensus in the session that is
         // current now — also when the clear was made in an earlier one. If nothing can be read, the raised floor
         // still refuses answers at the revision the thread showed.
         if (statusRef.current !== 'ready') return 'unconfirmed';

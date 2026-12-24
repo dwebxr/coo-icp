@@ -126,10 +126,13 @@ candid:
 	candid-extractor target/wasm32-unknown-unknown/release/eliza_backend.wasm > src/eliza_backend/eliza_backend.did
 
 # The frontend's bindings from the Candid file. dfx also writes an index.js that creates an actor from process.env;
-# the app creates its own (src/backend.ts), so that file is not kept.
+# the app creates its own (src/backend.ts), so that file is not kept. dfx 0.30 still imports the types from the SDK's
+# old packages (from 0.31 it uses the new names), so the imports are renamed.
 declarations:
 	$(DFX) generate eliza_backend --network local
 	rm -f $(FRONTEND)/src/declarations/generated/index.js $(FRONTEND)/src/declarations/generated/index.d.ts
+	perl -i -pe 's|\@dfinity/|\@icp-sdk/core/|g' $(FRONTEND)/src/declarations/generated/*.ts
+	@grep -rn '@dfinity/' $(FRONTEND)/src/declarations; [ $$? -eq 1 ] || { echo 'The bindings still import the old packages.'; exit 1; }
 
 check:
 	$(CARGO) fmt --all -- --check

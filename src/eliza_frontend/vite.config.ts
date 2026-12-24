@@ -9,8 +9,6 @@ export default defineConfig({
   // app uses these ids on a local host only (src/network.ts).
   envDir: fileURLToPath(new URL('../..', import.meta.url)),
   envPrefix: ['VITE_', 'CANISTER_ID_'],
-  // The agent's CBOR decoder refers to Node's `global`.
-  define: { global: 'globalThis' },
   server: {
     proxy: {
       '/api': {

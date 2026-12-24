@@ -1,14 +1,15 @@
-import { Actor, HttpAgent, type ActorMethod, type Identity } from '@dfinity/agent';
-import { AuthClient } from '@dfinity/auth-client';
-import type { IDL } from '@dfinity/candid';
-import { isDelegationValid, type DelegationChain } from '@dfinity/identity';
+import { Actor, type ActorMethod, type Identity } from '@icp-sdk/core/agent';
+import type { IDL } from '@icp-sdk/core/candid';
+import { isDelegationValid, type DelegationChain } from '@icp-sdk/core/identity';
 import {
   idlFactory,
   type _SERVICE,
   type Conversation as CandidConversation,
   type Message as CandidMessage,
 } from './declarations/eliza_backend';
+import { AnswerLost, CooAgent } from './lib/agent';
 import { isAuthError, isCanisterReject } from './lib/callErrors';
+import { internetIdentityAuth } from './lib/iiAuth';
 import { network } from './network';
 
 export interface Message {
@@ -53,18 +54,46 @@ export type ReplyStatus = 'unknown' | 'pending' | { done: Sent };
 
 export const NO_REPLY = "Coo couldn't reply.";
 
-/** The user closed the Internet Identity window. */
+/** The user closed the Internet Identity window, or a newer sign-in or a sign-out took over from this one. */
 export class SignInCancelled extends Error {}
 
+/** The browser did not let the Internet Identity window open. */
+export class SignInBlocked extends Error {}
+
+/** The user allowed Coo questions (queries) only; sending a message needs an update call. */
+export class SignInRestricted extends Error {}
+
+/** This device's clock is too far behind for the delegation to be checked. */
+export class SignInClock extends Error {}
+
 /** The stored delegation is expired, revoked or does not match the session key. */
-export class SessionInvalid extends Error {}
+export class SessionInvalid extends Error {
+  /** `mayHaveRun`: the call itself was accepted; it was asking for its answer that was refused. */
+  constructor(
+    message: string,
+    readonly mayHaveRun = false,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * What a sign-out deletes besides this page's own memory: nothing ('page'), this tab's session if it is still the one
+ * stored ('tab': it expired, or another tab signed out), or whatever this browser has stored ('browser').
+ */
+export type SignOutScope = 'page' | 'tab' | 'browser';
 
 export interface Backend {
   /** Prepares sign-in and restores a previous session, if any. Must resolve before signIn() is called. */
   restore(): Promise<Session | null>;
   /** Must be called synchronously from a click handler so the identity window is not blocked. */
   signIn(): Promise<Session>;
-  signOut(): Promise<void>;
+  /** Gives up the sign-in under way: it rejects with SignInCancelled. */
+  cancelSignIn(): void;
+  /** Stores the session signIn() returned, so a reload restores it. Until then it exists in this page only. */
+  keepSession(): Promise<void>;
+  /** With 'browser', no tab restores the stored session from the moment this is called. */
+  signOut(scope: SignOutScope): Promise<void>;
   /** The saved conversation, as one replica reports it (fast; a replica can be a little behind). */
   history(): Promise<Conversation>;
   /** The saved conversation, as the subnet certifies it (an update call: slower, never behind). */
@@ -87,67 +116,15 @@ export interface Auth {
   restore(): Promise<Identity | null>;
   /** Must begin synchronously inside a click handler, so the identity window is not blocked as a pop-up. */
   signIn(): Promise<Identity>;
-  signOut(): Promise<void>;
+  cancelSignIn(): void;
+  /** Stores the identity signIn() returned. */
+  keep(): Promise<void>;
+  signOut(scope: SignOutScope): Promise<void>;
 }
 
 function delegationOf(identity: Identity): DelegationChain | null {
   const maybe = identity as Identity & { getDelegation?: () => DelegationChain };
   return typeof maybe.getDelegation === 'function' ? maybe.getDelegation() : null;
-}
-
-function popupFeatures(): string | undefined {
-  // A centered window keeps the app visible behind it. Phones ignore features and open a tab.
-  if (window.matchMedia('(pointer: coarse)').matches) return undefined;
-  const width = 500;
-  const height = 720;
-  const left = Math.round(window.screenX + (window.outerWidth - width) / 2);
-  const top = Math.round(window.screenY + (window.outerHeight - height) / 2);
-  return `width=${width},height=${height},left=${left},top=${top},toolbar=0,location=0,menubar=0`;
-}
-
-export function internetIdentityAuth(identityProvider: string): Auth {
-  let client: AuthClient | null = null;
-  // The library idle manager leaks listeners and re-fires callbacks; the app runs its own idle timer.
-  const newClient = () => AuthClient.create({ idleOptions: { disableIdle: true } });
-
-  return {
-    async restore() {
-      client = await newClient();
-      // isAuthenticated() ignores expiry; the caller checks the delegation itself.
-      return (await client.isAuthenticated()) ? client.getIdentity() : null;
-    },
-
-    signIn() {
-      const current = client;
-      if (!current) return Promise.reject(new Error('Sign-in is not ready'));
-      return new Promise<Identity>((resolve, reject) => {
-        void current.login({
-          identityProvider,
-          windowOpenerFeatures: popupFeatures(),
-          onSuccess: () => {
-            // Ignore a late success from a client that was replaced by sign-out in the meantime.
-            if (client !== current) reject(new SignInCancelled());
-            else resolve(current.getIdentity());
-          },
-          onError: (reason) => {
-            reject(reason === 'UserInterrupt' ? new SignInCancelled() : new Error(reason || 'Sign-in failed'));
-          },
-        });
-      });
-    },
-
-    async signOut() {
-      const previous = client;
-      client = null;
-      try {
-        await previous?.logout();
-      } finally {
-        // logout() deletes the stored session key but keeps it in memory; a fresh client stores a new key
-        // so the next sign-in survives a reload.
-        client = await newClient();
-      }
-    },
-  };
 }
 
 const toMessage = (m: CandidMessage): Message => ({
@@ -186,7 +163,9 @@ export function createIcBackend(auth: Auth = internetIdentityAuth(network.identi
   // The identity of the current session, and the actors that call the canister as it.
   // Queries go through an agent that retries on its own. Updates go through one that never re-submits: the app
   // re-sends them itself (with a request id the canister deduplicates), so it always knows whether an earlier
-  // submission might still arrive. (The agent's v3 → v2 fallback only follows a v3 404, i.e. an unprocessed call.)
+  // submission might still arrive. (Two exceptions, both after a call that was not processed: where the v4 endpoint
+  // does not exist the agent sends the same signed request to v2, and it signs a new one if the network's certified
+  // time proves that the first had expired before it was sent.)
   let session: { identity: Identity; actors: Actors } | null = null;
   let restoring: Promise<Session | null> | null = null;
   // Bumped by every connect and sign-out, so a slower, superseded connect never publishes its actors.
@@ -201,8 +180,8 @@ export function createIcBackend(auth: Auth = internetIdentityAuth(network.identi
     const attempt = ++connection;
     const canisterId = network.backendCanisterId;
     if (!canisterId) throw new Error('No backend canister id for the local replica: deploy locally first.');
-    const queryAgent = HttpAgent.createSync({ identity, host: network.host });
-    const updateAgent = HttpAgent.createSync({ identity, host: network.host, retryTimes: 0 });
+    const queryAgent = CooAgent.createSync({ identity, host: network.host });
+    const updateAgent = CooAgent.createSync({ identity, host: network.host, retryTimes: 0 });
     // Only a local replica has its own root key. On the Internet Computer the agent's built-in key is the trust
     // anchor and must never be replaced by one fetched from the network.
     if (network.local) await Promise.all([queryAgent.fetchRootKey(), updateAgent.fetchRootKey()]);
@@ -224,7 +203,8 @@ export function createIcBackend(auth: Auth = internetIdentityAuth(network.identi
     try {
       return await fn(session.actors);
     } catch (err) {
-      if (isAuthError(err)) throw new SessionInvalid(String(err));
+      const lost = err instanceof AnswerLost;
+      if (isAuthError(lost ? err.cause : err)) throw new SessionInvalid(String(err), lost);
       throw err;
     }
   };
@@ -243,13 +223,20 @@ export function createIcBackend(auth: Auth = internetIdentityAuth(network.identi
       return auth.signIn().then(connect);
     },
 
-    async signOut() {
+    cancelSignIn() {
+      connection += 1;
+      auth.cancelSignIn();
+    },
+
+    keepSession: () => auth.keep(),
+
+    async signOut(scope) {
       connection += 1;
       // The session is dropped rather than its agents invalidated: an update call already submitted still
       // completes on its own (the canister may save it), but no new call can be made, and the app only learns
       // about that request again from the history it loads after the next sign-in.
       session = null;
-      await auth.signOut();
+      await auth.signOut(scope);
     },
 
     async history() {

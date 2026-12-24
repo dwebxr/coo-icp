@@ -2,8 +2,8 @@
 // be run against a local replica without Internet Identity. Loaded from main.tsx only on a local host, when the URL
 // has ?dev-identity, in the dev server or in the bundle `make e2e-local` builds for itself; it is not part of any
 // other build.
-import { DelegationChain, DelegationIdentity, Ed25519KeyIdentity } from '@dfinity/identity';
-import type { Identity } from '@dfinity/agent';
+import { DelegationChain, DelegationIdentity, Ed25519KeyIdentity } from '@icp-sdk/core/identity';
+import type { Identity } from '@icp-sdk/core/agent';
 import type { Auth } from '../backend';
 
 const SESSION_MS = 8 * 60 * 60 * 1000;
@@ -24,18 +24,31 @@ export function devAuth(name: string): Auth {
     return DelegationIdentity.fromDelegation(sessionKey, chain);
   };
 
+  let fresh: Ed25519KeyIdentity | null = null;
+  // What this tab uses, as stored.
+  let mine: string | null = null;
+
   return {
     async restore() {
       const root = stored();
+      mine = root && localStorage.getItem(key);
       return root ? session(root) : null;
     },
     async signIn() {
       const root = stored() ?? Ed25519KeyIdentity.generate();
-      localStorage.setItem(key, JSON.stringify(root.toJSON()));
+      fresh = root;
       return session(root);
     },
-    async signOut() {
-      localStorage.removeItem(key);
+    cancelSignIn() {
+      fresh = null;
+    },
+    async keep() {
+      if (!fresh) return;
+      mine = JSON.stringify(fresh.toJSON());
+      localStorage.setItem(key, mine);
+    },
+    async signOut(scope) {
+      if (scope === 'browser' || (scope === 'tab' && localStorage.getItem(key) === mine)) localStorage.removeItem(key);
     },
   };
 }

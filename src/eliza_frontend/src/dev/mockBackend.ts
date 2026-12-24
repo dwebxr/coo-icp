@@ -26,6 +26,7 @@
 //                 list gives each sign-in attempt its own mode (the last one repeats): signin=late,hang
 //               delay=<ms>  restore=<ms> (how long restoring the session takes; 250 by default)
 //               clear=<ms> (the clear call answers, and clears, only after this long)
+//               clearanswer=invalid (the clear runs, and asking for its answer is refused: the session was invalid)
 //               stale=<n> (the next n queries after a clear return the conversation from before it; laggy is stale=1)
 //               certified=<ms> (how long a read through consensus takes; 600 by default)
 //               certifiedfail=<n> (the first n reads through consensus fail as if the network were down)
@@ -116,6 +117,8 @@ export function createMockBackend(scenario: string): Backend {
   let certifiedFailures = Number(params.get('certifiedfail') ?? 0);
 
   let signedIn = scenario !== 'signedout' && scenario !== '';
+  // What a reload would restore.
+  let stored = signedIn;
   let expiresAt = Date.now() + (scenario === 'expiring' ? 4000 : 8 * 3600 * 1000);
   let principal = PRINCIPAL;
   const session = (): Session => ({ principal });
@@ -181,7 +184,7 @@ export function createMockBackend(scenario: string): Backend {
     certifiedReads: 0,
     clears: 0,
     get session() {
-      return signedIn;
+      return stored;
     },
   };
   (window as unknown as { __mock: typeof stats }).__mock = stats;
@@ -243,15 +246,23 @@ export function createMockBackend(scenario: string): Backend {
       if (mode === 'hang') return new Promise<Session>(() => {});
       if (mode === 'cancel') throw new SignInCancelled();
       if (mode === 'error' || mode === 'lateerror') throw new Error('mock sign-in failure');
-      signedIn = true;
+      // Completes even after cancelSignIn(): the app has to ignore it all the same.
       expiresAt = Date.now() + 8 * 3600 * 1000;
       principal = params.get('relogin') ?? principal;
       return session();
     },
 
-    async signOut() {
+    cancelSignIn() {},
+
+    async keepSession() {
+      signedIn = true;
+      stored = true;
+    },
+
+    async signOut(scope) {
       await sleep(80);
       signedIn = false;
+      if (scope !== 'page') stored = false;
     },
 
     async history() {
@@ -422,6 +433,7 @@ export function createMockBackend(scenario: string): Backend {
       otherTab(c);
       localStorage.setItem(floorKeyOf(principal), `0:${c.revision}`);
     }
+    if (params.get('clearanswer') === 'invalid') throw new SessionInvalid('mock: refused while polling', true);
     if (scenario === 'clearlost') throw new Error('Failed to fetch');
     return cleared;
   }

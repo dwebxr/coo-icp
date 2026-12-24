@@ -52,8 +52,9 @@ interface State {
 /**
  * Sends a message and resolves with what happened to it, or null once no longer active. Throws SessionInvalid.
  * `uncertain`: an earlier attempt may have been saved (a retry of an unconfirmed message).
- * Only the canister's own answers decide the outcome; status queries are only used to wait. Everything, including
- * the calls themselves, ends by `deadline` (five minutes from now by default).
+ * Only the canister's own answers decide the outcome. A status query is used to wait, and for the reply once it
+ * reports one; "unknown" from it is no verdict. Waiting ends by `deadline` (five minutes from now by default); a call
+ * already submitted is not recalled by that.
  */
 export async function deliver(
   requestId: string,
